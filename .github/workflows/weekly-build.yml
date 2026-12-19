@@ -10,6 +10,8 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       should-skip: ${{ steps.check.outputs.skip }}
+      version: ${{ steps.check.outputs.version }}
+      tag: ${{ steps.check.outputs.tag }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -17,25 +19,30 @@ jobs:
       - name: Check if release already exists
         id: check
         run: |
-          # Get latest v2ray version
-          VERSION=$(curl -s https://api.github.com/repos/v2fly/v2ray-core/releases/latest | jq -r .name)
+          # Resolve the version once; later jobs use this job's outputs
+          VERSION=$(./latest-version.sh)
           TAG="v2ray-$VERSION"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
-          # Check if release already exists in this repo
-          if gh release view "$TAG" >/dev/null 2>&1; then
+          # Check if release already exists in this repo; any error other
+          # than "not found" fails the job instead of triggering a rebuild
+          if out=$(gh release view "$TAG" --json tagName 2>&1); then
             echo "Release $TAG already exists. Skipping build."
-            echo "skip=true" >> $GITHUB_OUTPUT
-            exit 0
-          else
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          elif [[ "$out" == *"release not found"* ]]; then
             echo "Release $TAG does not exist. Proceeding with build."
-            echo "skip=false" >> $GITHUB_OUTPUT
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Failed to look up release $TAG: $out" >&2
+            exit 1
           fi
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   build-docker:
     needs: check-release
-    if: needs.check-release.outputs.should-skip != 'true'
+    if: needs.check-release.outputs.should-skip == 'false'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -50,15 +57,14 @@ jobs:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
 
-      - name: Install jq
-        run: sudo apt-get update && sudo apt-get install -y jq
-
       - name: Run Docker build script
         run: ./build-docker.sh
+        env:
+          VERSION: ${{ needs.check-release.outputs.version }}
 
   build-packages:
     needs: check-release
-    if: needs.check-release.outputs.should-skip != 'true'
+    if: needs.check-release.outputs.should-skip == 'false'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -67,14 +73,15 @@ jobs:
       - name: Set up Docker
         uses: docker/setup-buildx-action@v3
 
-      - name: Install jq
-        run: sudo apt-get update && sudo apt-get install -y jq
-
       - name: Run DEB build script
         run: ./build-deb.sh
+        env:
+          VERSION: ${{ needs.check-release.outputs.version }}
 
       - name: Run RPM build script
         run: ./build-rpm.sh
+        env:
+          VERSION: ${{ needs.check-release.outputs.version }}
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
@@ -85,7 +92,7 @@ jobs:
 
   create-release:
     needs: [check-release, build-packages]
-    if: needs.check-release.outputs.should-skip != 'true'
+    if: needs.check-release.outputs.should-skip == 'false'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -93,13 +100,6 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
-
-      - name: Get latest v2ray version
-        id: version
-        run: |
-          VERSION=$(curl -s https://api.github.com/repos/v2fly/v2ray-core/releases/latest | jq -r .name)
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
-          echo "tag=v2ray-$VERSION" >> $GITHUB_OUTPUT
 
       - name: Download build artifacts
         uses: actions/download-artifact@v4
@@ -110,10 +110,10 @@ jobs:
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.version.outputs.tag }}
-          name: "V2Ray ${{ steps.version.outputs.version }}"
+          tag_name: ${{ needs.check-release.outputs.tag }}
+          name: "V2Ray ${{ needs.check-release.outputs.version }}"
           body: |
-            Automated weekly build of V2Ray ${{ steps.version.outputs.version }}
+            Automated weekly build of V2Ray ${{ needs.check-release.outputs.version }}
 
             This release contains pre-built packages for:
             - Debian/Ubuntu (.deb files) for amd64 and arm64
