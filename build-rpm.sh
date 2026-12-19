@@ -3,7 +3,7 @@
 set -euo pipefail
 
 mkdir -p build/
-VERSION=$(curl -s https://api.github.com/repos/v2fly/v2ray-core/releases/latest | jq -r .name)
+VERSION=${VERSION:-$("$(dirname "$0")"/latest-version.sh)}
 
 function build() {
     PKG_ARCH=$1
